@@ -1,0 +1,11 @@
+# Bundled tools -- obtained via fetch_binaries.py / CI, never committed.
+bin/
+
+# PyInstaller build output.
+build/
+dist/
+*.spec
+
+# Python bytecode.
+__pycache__/
+*.pyc

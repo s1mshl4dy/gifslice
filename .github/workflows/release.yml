@@ -1,0 +1,72 @@
+name: release
+
+# Build and publish a standalone Windows release whenever a version tag is
+# pushed. Building the binary in public CI from public source is the core
+# integrity guarantee for this unsigned application.
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install ffmpeg and gifsicle
+        run: choco install ffmpeg gifsicle -y --no-progress
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt pyinstaller
+
+      - name: Build with PyInstaller (--onedir)
+        run: >
+          pyinstaller --noconfirm --clean --onedir --windowed
+          --name gifslice --icon gifslice.ico gifslice.py
+
+      - name: Bundle ffmpeg and gifsicle into bin/
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\gifslice\bin | Out-Null
+          $ff = Get-ChildItem C:\ProgramData\chocolatey\lib -Recurse -Filter ffmpeg.exe |
+                Select-Object -First 1
+          $gs = Get-ChildItem C:\ProgramData\chocolatey\lib -Recurse -Filter gifsicle.exe |
+                Select-Object -First 1
+          if (-not $ff) { throw 'ffmpeg.exe not found after install' }
+          if (-not $gs) { throw 'gifsicle.exe not found after install' }
+          Copy-Item $ff.FullName dist\gifslice\bin\ffmpeg.exe
+          Copy-Item $gs.FullName dist\gifslice\bin\gifsicle.exe
+          Copy-Item gifslice.ico dist\gifslice\gifslice.ico
+
+      - name: Zip the onedir bundle
+        shell: pwsh
+        run: |
+          $zip = "gifslice-${{ github.ref_name }}-windows.zip"
+          Compress-Archive -Path dist\gifslice -DestinationPath $zip
+          "ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+
+      - name: Compute SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash $env:ZIP -Algorithm SHA256).Hash.ToLower()
+          "$hash  $env:ZIP" | Out-File -FilePath "$env:ZIP.sha256" -Encoding ascii
+          Write-Host "SHA-256: $hash"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ env.ZIP }}
+            ${{ env.ZIP }}.sha256
