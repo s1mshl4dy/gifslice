@@ -1,10 +1,10 @@
 # gifslice
 #
-# A standalone Windows desktop app that loads an animated GIF, lets you place
-# and shape a crop rectangle over a looping preview, and exports a cropped
-# (and optionally scaled) GIF. It can target a Discord profile banner in one
-# click, hit an arbitrary file-size budget automatically, or perform a
-# genuinely lossless crop.
+# A standalone Windows desktop app that loads an animated GIF or a video
+# clip, lets you place and shape a crop rectangle over a looping preview,
+# and exports a cropped (and optionally scaled) GIF. It can target a Discord
+# profile banner in one click, hit an arbitrary file-size budget
+# automatically, or (for GIF input) perform a genuinely lossless crop.
 #
 # The app is a GUI front end over a bundled ffmpeg + gifsicle pipeline. It
 # makes zero network requests -- all processing is local.
@@ -13,15 +13,23 @@
 #   pip install -r requirements.txt
 #   python fetch_binaries.py        (downloads ffmpeg.exe + gifsicle.exe into bin/)
 #
-# Run:
+# Run (GUI):
 #   python gifslice.py
+#
+# Run (headless CLI -- intended for scripts and AI agents, see AGENTS.md):
+#   python gifslice.py probe  INPUT.gif [--json]
+#   python gifslice.py export INPUT.gif -o OUTPUT.gif [options]
 #
 # License: MIT.
 
 import os
+import re
 import sys
+import json
+import math
 import shutil
 import tempfile
+import argparse
 import subprocess
 
 from PIL import Image, ImageSequence
@@ -60,9 +68,27 @@ PRESETS = [
 ]
 PRESET_TOL = 0.005
 
+# Video inputs are recognized by extension (GIFs by content). The preview
+# is decoded once into memory, so it is capped: downscaled to PREVIEW_MAX_W,
+# resampled to at most PREVIEW_MAX_FPS, and never more than
+# PREVIEW_MAX_FRAMES frames. Export always reads the full-quality source.
+VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".wmv",
+              ".mpg", ".mpeg"}
+PREVIEW_MAX_W = 480
+PREVIEW_MAX_FPS = 12.0
+PREVIEW_MAX_FRAMES = 240
+
+# CLI exit codes -- part of the documented interface (see AGENTS.md).
+EXIT_OK = 0          # success
+EXIT_INTERNAL = 1    # unexpected internal error
+EXIT_USAGE = 2       # invalid command line or option values
+EXIT_FILE = 3        # input/output file problem
+EXIT_TOOL = 4        # ffmpeg/gifsicle missing or failed
+EXIT_BUDGET = 5      # size budget cannot be met
+
 
 # --------------------------------------------------------------------------
-# Bundled binary location -- never the system PATH
+# Bundled binary location -- on Windows, never the system PATH
 # --------------------------------------------------------------------------
 def _app_dir():
     if getattr(sys, "frozen", False):
@@ -70,8 +96,23 @@ def _app_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 
-FFMPEG = os.path.join(_app_dir(), "bin", "ffmpeg.exe")
-GIFSICLE = os.path.join(_app_dir(), "bin", "gifsicle.exe")
+def _tool_path(name):
+    """Resolve a tool binary.
+
+    On Windows the bundled copy is the only one ever used -- the packaged
+    app must stay self-contained and auditable. On other platforms (source
+    checkouts for development or headless CLI use) the bundled copy is
+    preferred when present, otherwise the system PATH.
+    """
+    exe = name + ".exe" if os.name == "nt" else name
+    bundled = os.path.join(_app_dir(), "bin", exe)
+    if os.name == "nt" or os.path.exists(bundled):
+        return bundled
+    return shutil.which(name) or bundled
+
+
+FFMPEG = _tool_path("ffmpeg")
+GIFSICLE = _tool_path("gifsicle")
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
@@ -80,6 +121,17 @@ class ToolError(Exception):
         super().__init__(tool)
         self.tool = tool
         self.tail = tail
+
+
+class BudgetImpossible(Exception):
+    """The size budget cannot be met even at maximum lossy compression."""
+
+    def __init__(self, budget, achievable, K):
+        super().__init__("size budget cannot be met")
+        self.budget = budget
+        self.achievable = achievable
+        self.gap = achievable - budget
+        self.K = K
 
 
 def run_proc(args):
@@ -384,7 +436,214 @@ class PreviewView(QGraphicsView):
 
 
 # --------------------------------------------------------------------------
-# Export pipeline -- runs on a background thread
+# Export pipeline -- pure functions, no Qt. Shared by the GUI and the CLI.
+# --------------------------------------------------------------------------
+def _preserve_timing(inp, stage, K):
+    """Set each kept frame's delay so the dropped frames' time is
+    absorbed and total duration matches the source exactly."""
+    with Image.open(inp) as im:
+        src_durs = [f.info.get("duration", 100) or 100
+                    for f in ImageSequence.Iterator(im)]
+    # Each kept frame inherits the summed duration of its K-frame group
+    # (centiseconds, the GIF delay unit).
+    targets = []
+    for start in range(0, len(src_durs), K):
+        group = src_durs[start:start + K]
+        targets.append(max(2, round(sum(group) / 10.0)))
+    with Image.open(stage) as im:
+        targets = targets[:getattr(im, "n_frames", 1)]
+    fixed = stage + ".timed.gif"
+    if len(set(targets)) == 1:
+        run_proc([GIFSICLE, "-O3", f"--delay={targets[0]}",
+                  stage, "-o", fixed])
+    else:
+        args = [GIFSICLE, "-O3", "-U", stage]
+        for idx, d in enumerate(targets):
+            args += [f"--delay={d}", f"#{idx}"]
+        args += ["-o", fixed]
+        run_proc(args)
+    os.replace(fixed, stage)
+
+
+def _deliver(src, dest, lossy):
+    shutil.copyfile(src, dest)
+    with Image.open(dest) as im:
+        frames = getattr(im, "n_frames", 1)
+        w, h = im.size
+    return {"path": dest, "ow": w, "oh": h, "frames": frames,
+            "size": os.path.getsize(dest), "lossy": lossy}
+
+
+def run_export(inp, dest, crop, export, limit, budget_bytes, K,
+               progress=lambda msg: None, src_fps=None,
+               start=None, duration=None):
+    """Crop/scale/encode `inp` into `dest`. The single export entry point.
+
+    crop is (x, y, w, h) in source pixels; export is the output (w, h);
+    K keeps one frame in every K (playback duration preserved). For GIF
+    input src_fps is None; for video input it is the source frame rate,
+    and start/duration optionally trim the clip (seconds). Raises
+    ToolError if ffmpeg/gifsicle fails and BudgetImpossible if `limit` is
+    set and `budget_bytes` cannot be met at maximum lossy compression.
+    Returns a result dict: path, ow, oh, frames, size, lossy.
+    """
+    x, y, w, h = crop
+    ow, oh = export
+    is_video = src_fps is not None
+    tmp = tempfile.mkdtemp(prefix="gifslice_")
+    try:
+        stage = os.path.join(tmp, "stage.gif")
+        scaling = (ow, oh) != (w, h)
+
+        # ---- Stage A: produce stage.gif --------------------------------
+        if not is_video and not scaling and K == 1:
+            # Path 1 -- lossless crop, gifsicle only (GIF input only).
+            progress("Cropping (lossless)...")
+            run_proc([GIFSICLE, "--crop", f"{x},{y}+{w}x{h}",
+                      "-O3", inp, "-o", stage])
+        else:
+            # Path 2 -- two-pass palette via ffmpeg.
+            base = (f"crop={w}:{h}:{x}:{y},"
+                    f"scale={ow}:{oh}:flags=lanczos")
+            if K == 1:
+                P = base
+            elif is_video:
+                # The fps filter resamples; the GIF muxer then writes
+                # delays from the timestamps, so duration is preserved.
+                P = f"fps={src_fps / K:.6g},{base}"
+            else:
+                P = f"select='not(mod(n\\,{K}))',setpts={K}*PTS,{base}"
+            in_opts = []
+            if start is not None:
+                in_opts += ["-ss", f"{start:g}"]
+            if duration is not None:
+                in_opts += ["-t", f"{duration:g}"]
+            palette = os.path.join(tmp, "palette.png")
+            progress("Generating palette...")
+            run_proc([FFMPEG, "-y", *in_opts, "-i", inp, "-vf",
+                      f"{P},palettegen=stats_mode=diff", palette])
+            progress("Encoding frames...")
+            run_proc([FFMPEG, "-y", *in_opts, "-i", inp, "-i", palette,
+                      "-lavfi",
+                      f"{P}[v];[v][1:v]paletteuse=dither=bayer:"
+                      f"bayer_scale=3:diff_mode=rectangle", stage])
+            if K > 1 and not is_video:
+                # ffmpeg's select+setpts leaves each kept frame's delay
+                # off from the source. Rewrite the delays so total
+                # playback duration is unchanged (never faster).
+                progress("Preserving playback timing...")
+                _preserve_timing(inp, stage, K)
+
+        # ---- Stage B: meet the size budget -----------------------------
+        if not limit:
+            return _deliver(stage, dest, None)
+
+        B = budget_bytes
+        if os.path.getsize(stage) <= B:
+            return _deliver(stage, dest, None)
+
+        progress("Compressing to size budget...")
+        trial = os.path.join(tmp, "trial.gif")
+
+        def encode(L):
+            run_proc([GIFSICLE, "-O3", f"--lossy={L}", stage, "-o", trial])
+            return os.path.getsize(trial)
+
+        if encode(250) > B:
+            raise BudgetImpossible(B, os.path.getsize(trial), K)
+
+        # Binary search the smallest lossy L in (0, 250) within budget.
+        lo, hi, best = 1, 250, 250
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            progress(f"Compressing... (lossy {mid})")
+            if encode(mid) <= B:
+                best, hi = mid, mid - 1
+            else:
+                lo = mid + 1
+        encode(best)
+        return _deliver(trial, dest, best)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------
+# Input probing -- GIFs by content, videos via ffmpeg (no bundled ffprobe)
+# --------------------------------------------------------------------------
+def probe_gif(path):
+    """Read a GIF's basic facts. Raises if the file is not a GIF."""
+    with Image.open(path) as im:
+        if (im.format or "").upper() != "GIF":
+            raise ValueError("not a GIF file")
+        durations = [f.info.get("duration", 100) or 100
+                     for f in ImageSequence.Iterator(im)]
+        w, h = im.size
+    return {"kind": "gif", "path": os.path.abspath(path),
+            "width": w, "height": h, "frames": len(durations),
+            "duration_s": round(sum(durations) / 1000.0, 3),
+            "size_bytes": os.path.getsize(path)}
+
+
+def probe_video(path):
+    """Read a video's dimensions, frame rate and duration by parsing
+    `ffmpeg -i` stderr (ffprobe is not bundled). Raises ValueError if the
+    file has no parseable video stream."""
+    p = subprocess.run([FFMPEG, "-hide_banner", "-i", path],
+                       capture_output=True, creationflags=_NO_WINDOW)
+    err = p.stderr.decode("utf-8", "replace")
+
+    m = re.search(r"Stream #.*: Video: .*?, (\d{2,5})x(\d{2,5})", err)
+    if not m:
+        raise ValueError("no video stream found")
+    w, h = int(m.group(1)), int(m.group(2))
+
+    m = re.search(r"(\d+(?:\.\d+)?) fps", err)
+    if not m:
+        m = re.search(r"(\d+(?:\.\d+)?) tbr", err)
+    if not m:
+        raise ValueError("could not determine the frame rate")
+    fps = float(m.group(1))
+    if fps <= 0:
+        raise ValueError("could not determine the frame rate")
+
+    m = re.search(r"Duration: (\d+):(\d{2}):(\d{2}(?:\.\d+)?)", err)
+    if not m:
+        raise ValueError("could not determine the duration")
+    dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    if dur <= 0:
+        raise ValueError("could not determine the duration")
+
+    # ffmpeg auto-rotates on decode, so a 90/270-degree display rotation
+    # swaps the effective dimensions.
+    m = re.search(r"rotation of (-?\d+(?:\.\d+)?) degrees", err)
+    if m and round(abs(float(m.group(1)))) % 180 == 90:
+        w, h = h, w
+
+    return {"kind": "video", "path": os.path.abspath(path),
+            "width": w, "height": h, "fps": round(fps, 3),
+            "frames": max(1, round(dur * fps)),
+            "duration_s": round(dur, 3),
+            "size_bytes": os.path.getsize(path)}
+
+
+def probe_media(path):
+    """Probe a GIF (detected by content) or a video (by extension)."""
+    try:
+        return probe_gif(path)
+    except Exception:  # noqa: BLE001
+        pass
+    if os.path.splitext(path)[1].lower() in VIDEO_EXTS:
+        if not os.path.exists(FFMPEG):
+            raise ToolError(os.path.basename(FFMPEG),
+                            "ffmpeg is required to read video files")
+        return probe_video(path)
+    raise ValueError(
+        "not a GIF or a supported video ("
+        + " ".join(sorted(e.lstrip(".") for e in VIDEO_EXTS)) + ")")
+
+
+# --------------------------------------------------------------------------
+# Export worker -- runs the pipeline on a background thread for the GUI
 # --------------------------------------------------------------------------
 class ExportWorker(QThread):
     progress = pyqtSignal(str)
@@ -392,134 +651,32 @@ class ExportWorker(QThread):
     failed = pyqtSignal(str)
     impossible = pyqtSignal(dict)
 
-    def __init__(self, inp, dest, crop, export, limit, budget_bytes, K):
+    def __init__(self, inp, dest, crop, export, limit, budget_bytes, K,
+                 src_fps=None):
         super().__init__()
         self.inp = inp
         self.dest = dest
-        self.x, self.y, self.w, self.h = crop
-        self.ow, self.oh = export
+        self.crop = tuple(crop)
+        self.export = tuple(export)
         self.limit = limit
         self.budget = budget_bytes
         self.K = K
+        self.src_fps = src_fps
 
     def run(self):
-        tmp = tempfile.mkdtemp(prefix="gifslice_")
         try:
-            stage = os.path.join(tmp, "stage.gif")
-            scaling = (self.ow, self.oh) != (self.w, self.h)
-            K = self.K
-
-            # ---- Stage A: produce stage.gif --------------------------------
-            if not scaling and K == 1:
-                # Path 1 -- lossless crop, gifsicle only.
-                self.progress.emit("Cropping (lossless)...")
-                run_proc([GIFSICLE, "--crop",
-                          f"{self.x},{self.y}+{self.w}x{self.h}",
-                          "-O3", self.inp, "-o", stage])
-            else:
-                # Path 2 -- two-pass palette via ffmpeg.
-                if K == 1:
-                    P = (f"crop={self.w}:{self.h}:{self.x}:{self.y},"
-                         f"scale={self.ow}:{self.oh}:flags=lanczos")
-                else:
-                    P = (f"select='not(mod(n\\,{K}))',setpts={K}*PTS,"
-                         f"crop={self.w}:{self.h}:{self.x}:{self.y},"
-                         f"scale={self.ow}:{self.oh}:flags=lanczos")
-                palette = os.path.join(tmp, "palette.png")
-                self.progress.emit("Generating palette...")
-                run_proc([FFMPEG, "-y", "-i", self.inp, "-vf",
-                          f"{P},palettegen=stats_mode=diff", palette])
-                self.progress.emit("Encoding frames...")
-                run_proc([FFMPEG, "-y", "-i", self.inp, "-i", palette,
-                          "-lavfi",
-                          f"{P}[v];[v][1:v]paletteuse=dither=bayer:"
-                          f"bayer_scale=3:diff_mode=rectangle", stage])
-                if K > 1:
-                    # ffmpeg's select+setpts leaves each kept frame's delay
-                    # off from the source. Rewrite the delays so total
-                    # playback duration is unchanged (never faster).
-                    self.progress.emit("Preserving playback timing...")
-                    self._preserve_timing(stage, K)
-
-            # ---- Stage B: meet the size budget -----------------------------
-            if not self.limit:
-                self._finish(stage, None)
-                return
-
-            B = self.budget
-            if os.path.getsize(stage) <= B:
-                self._finish(stage, None)
-                return
-
-            self.progress.emit("Compressing to size budget...")
-            trial = os.path.join(tmp, "trial.gif")
-
-            def encode(L):
-                run_proc([GIFSICLE, "-O3", f"--lossy={L}", stage, "-o", trial])
-                return os.path.getsize(trial)
-
-            if encode(250) > B:
-                size250 = os.path.getsize(trial)
-                self.impossible.emit({
-                    "budget": B, "achievable": size250,
-                    "gap": size250 - B, "K": K,
-                })
-                return
-
-            # Binary search the smallest lossy L in (0, 250) within budget.
-            lo, hi, best = 1, 250, 250
-            while lo <= hi:
-                mid = (lo + hi) // 2
-                self.progress.emit(f"Compressing... (lossy {mid})")
-                if encode(mid) <= B:
-                    best, hi = mid, mid - 1
-                else:
-                    lo = mid + 1
-            encode(best)
-            self._finish(trial, best)
-
+            result = run_export(self.inp, self.dest, self.crop, self.export,
+                                self.limit, self.budget, self.K,
+                                self.progress.emit, src_fps=self.src_fps)
+            self.done.emit(result)
+        except BudgetImpossible as e:
+            self.impossible.emit({"budget": e.budget,
+                                  "achievable": e.achievable,
+                                  "gap": e.gap, "K": e.K})
         except ToolError as e:
             self.failed.emit(f"{e.tool} reported an error:\n\n{e.tail}")
         except Exception as e:  # noqa: BLE001
             self.failed.emit(str(e))
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-
-    def _preserve_timing(self, stage, K):
-        """Set each kept frame's delay so the dropped frames' time is
-        absorbed and total duration matches the source exactly."""
-        with Image.open(self.inp) as im:
-            src_durs = [f.info.get("duration", 100) or 100
-                        for f in ImageSequence.Iterator(im)]
-        # Each kept frame inherits the summed duration of its K-frame group
-        # (centiseconds, the GIF delay unit).
-        targets = []
-        for start in range(0, len(src_durs), K):
-            group = src_durs[start:start + K]
-            targets.append(max(2, round(sum(group) / 10.0)))
-        with Image.open(stage) as im:
-            targets = targets[:getattr(im, "n_frames", 1)]
-        fixed = stage + ".timed.gif"
-        if len(set(targets)) == 1:
-            run_proc([GIFSICLE, "-O3", f"--delay={targets[0]}",
-                      stage, "-o", fixed])
-        else:
-            args = [GIFSICLE, "-O3", "-U", stage]
-            for idx, d in enumerate(targets):
-                args += [f"--delay={d}", f"#{idx}"]
-            args += ["-o", fixed]
-            run_proc(args)
-        os.replace(fixed, stage)
-
-    def _finish(self, src, lossy):
-        shutil.copyfile(src, self.dest)
-        with Image.open(self.dest) as im:
-            frames = getattr(im, "n_frames", 1)
-            w, h = im.size
-        self.done.emit({
-            "path": self.dest, "ow": w, "oh": h, "frames": frames,
-            "size": os.path.getsize(self.dest), "lossy": lossy,
-        })
 
 
 # --------------------------------------------------------------------------
@@ -626,6 +783,9 @@ class MainWindow(QMainWindow):
         self.durations = []
         self.src_w = 0
         self.src_h = 0
+        self.src_fps = None             # None for GIF input, fps for video
+        self.total_frames = 0           # source frames (estimated for video)
+        self.preview_scale = 1.0        # source px per preview px
         self.crop = [0, 0, 1, 1]
         self.ratio = DEFAULT_RATIO
         self.locked = False
@@ -640,6 +800,7 @@ class MainWindow(QMainWindow):
         self._frame_idx = 0
         self._worker = None
         self._export_dest = None
+        self._last_K = 1
 
         self._build_ui()
         self._set_loaded(False)
@@ -653,7 +814,7 @@ class MainWindow(QMainWindow):
 
         # Top bar.
         top = QHBoxLayout()
-        self.open_btn = QPushButton("Open GIF...")
+        self.open_btn = QPushButton("Open GIF / video...")
         self.open_btn.clicked.connect(self.open_gif)
         self.new_btn = ArmedButton("New", "Click again to confirm",
                                    lambda: self.dirty)
@@ -805,20 +966,47 @@ class MainWindow(QMainWindow):
 
     # ---- loading ---------------------------------------------------------
     def open_gif(self):
+        vids = " ".join("*" + e for e in sorted(VIDEO_EXTS))
         path, _ = QFileDialog.getOpenFileName(
-            self, "Open GIF", "", "GIF images (*.gif);;All files (*)")
+            self, "Open GIF or video", "",
+            f"GIF images and videos (*.gif {vids});;GIF images (*.gif);;"
+            f"Video files ({vids});;All files (*)")
         if not path:
             return
+        self.load_media(path)
+
+    def load_media(self, path):
+        is_video = os.path.splitext(path)[1].lower() in VIDEO_EXTS
         try:
-            frames, durations, size = self._decode_gif(path)
+            if is_video:
+                if not os.path.exists(FFMPEG):
+                    raise ValueError(
+                        "ffmpeg is required to read video files. Run "
+                        "'python fetch_binaries.py' for local development.")
+                QApplication.setOverrideCursor(
+                    QCursor(Qt.CursorShape.WaitCursor))
+                self.status_label.setText("Decoding video preview...")
+                QApplication.processEvents()
+                try:
+                    (frames, durations, size, fps, scale,
+                     total) = self._decode_video(path)
+                finally:
+                    QApplication.restoreOverrideCursor()
+            else:
+                frames, durations, size = self._decode_gif(path)
+                fps, scale, total = None, 1.0, len(frames)
         except Exception as e:  # noqa: BLE001
-            QMessageBox.critical(self, "Could not open GIF",
-                                 f"This file could not be read as a GIF.\n\n{e}")
+            QMessageBox.critical(
+                self, "Could not open file",
+                f"This file could not be read as a GIF or video.\n\n{e}")
             return
         self.gif_path = path
         self.frames = frames
         self.durations = durations
         self.src_w, self.src_h = size
+        self.src_fps = fps
+        self.preview_scale = scale
+        self.total_frames = total
         self._defaults()
         self._set_loaded(True)
         self._update_info_label()
@@ -843,6 +1031,49 @@ class MainWindow(QMainWindow):
             raise ValueError("The GIF contains no frames.")
         return frames, durations, im.size
 
+    @staticmethod
+    def _decode_video(path):
+        """Decode a capped, downscaled preview of a video via ffmpeg.
+
+        The preview can be smaller and slower than the source (the crop
+        still operates in source pixels; export reads the full-quality
+        source). Returns (pixmaps, durations_ms, (src_w, src_h), fps,
+        preview_scale, estimated_source_frames).
+        """
+        meta = probe_video(path)
+        sw, sh, fps = meta["width"], meta["height"], meta["fps"]
+        dur = meta["duration_s"]
+        pw = min(sw, PREVIEW_MAX_W)
+        ph = max(1, round(sh * pw / sw))
+        pfps = min(fps, PREVIEW_MAX_FPS)
+        if dur * pfps > PREVIEW_MAX_FRAMES:
+            pfps = PREVIEW_MAX_FRAMES / dur
+        args = [FFMPEG, "-v", "error", "-i", path,
+                "-vf", f"fps={pfps:.6g},scale={pw}:{ph}:flags=bilinear",
+                "-f", "rawvideo", "-pix_fmt", "rgba", "-"]
+        proc = subprocess.Popen(args, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL,
+                                creationflags=_NO_WINDOW)
+        frames = []
+        nbytes = pw * ph * 4
+        try:
+            while len(frames) < PREVIEW_MAX_FRAMES:
+                buf = proc.stdout.read(nbytes)
+                if buf is None or len(buf) < nbytes:
+                    break
+                qim = QImage(buf, pw, ph, pw * 4,
+                             QImage.Format.Format_RGBA8888).copy()
+                frames.append(QPixmap.fromImage(qim))
+        finally:
+            proc.stdout.close()
+            proc.terminate()
+            proc.wait()
+        if not frames:
+            raise ValueError("No video frames could be decoded.")
+        durations = [max(10, round(1000.0 / pfps))] * len(frames)
+        return (frames, durations, (sw, sh), fps, sw / pw,
+                meta["frames"])
+
     def _defaults(self):
         """Reset every control to defaults, keeping the loaded GIF."""
         self.ratio = DEFAULT_RATIO
@@ -859,15 +1090,21 @@ class MainWindow(QMainWindow):
     def _update_info_label(self):
         dur = sum(self.durations) / 1000.0
         fsize = human_size(os.path.getsize(self.gif_path))
+        if self.src_fps is not None:
+            detail = (f"video, {self.src_fps:g} fps  -  "
+                      f"~{self.total_frames} frames")
+        else:
+            detail = f"{len(self.frames)} frames"
         self.info_label.setText(
             f"{os.path.basename(self.gif_path)}  -  "
             f"{self.src_w}x{self.src_h} px  -  "
-            f"{len(self.frames)} frames  -  {dur:.2f} s  -  {fsize}")
+            f"{detail}  -  {dur:.2f} s  -  {fsize}")
 
     def _start_preview(self):
         self.anim_timer.stop()
         self._frame_idx = 0
         self.scene.setSceneRect(0, 0, self.src_w, self.src_h)
+        self.pixmap_item.setScale(self.preview_scale)
         self.pixmap_item.setPixmap(self.frames[0])
         self._sync = True               # setRange can clamp + emit signals
         try:
@@ -896,6 +1133,10 @@ class MainWindow(QMainWindow):
         self.frames = []
         self.durations = []
         self.src_w = self.src_h = 0
+        self.src_fps = None
+        self.total_frames = 0
+        self.preview_scale = 1.0
+        self.pixmap_item.setScale(1.0)
         self.pixmap_item.setPixmap(QPixmap())
         self.crop_item.hide()
         self.scene.setSceneRect(0, 0, 0, 0)
@@ -1125,11 +1366,12 @@ class MainWindow(QMainWindow):
     def do_export(self):
         if not self.frames:
             return
-        for tool, path in (("ffmpeg.exe", FFMPEG), ("gifsicle.exe", GIFSICLE)):
+        for path in (FFMPEG, GIFSICLE):
             if not os.path.exists(path):
                 QMessageBox.critical(
                     self, "Missing bundled tool",
-                    f"'{tool}' was not found.\n\nExpected location:\n"
+                    f"'{os.path.basename(path)}' was not found.\n\n"
+                    f"Expected location:\n"
                     f"{os.path.join(_app_dir(), 'bin')}\n\n"
                     f"Run 'python fetch_binaries.py' for local development.")
                 return
@@ -1143,12 +1385,14 @@ class MainWindow(QMainWindow):
         self._run_pipeline(K=1)
 
     def _run_pipeline(self, K):
+        self._last_K = K
         budget_bytes = int(self.budget_mb * 1024 * 1024)
         self.export_btn.setEnabled(False)
         self.progress.show()
         self._worker = ExportWorker(
             self.gif_path, self._export_dest, list(self.crop),
-            list(self.export), self.limit_enabled, budget_bytes, K)
+            list(self.export), self.limit_enabled, budget_bytes, K,
+            src_fps=self.src_fps)
         self._worker.progress.connect(self.status_label.setText)
         self._worker.done.connect(self._on_export_done)
         self._worker.failed.connect(self._on_export_failed)
@@ -1163,10 +1407,13 @@ class MainWindow(QMainWindow):
     def _on_export_done(self, result):
         self._export_finished_ui()
         self.dirty = False
-        if result["lossy"] is None:
+        if result["lossy"] is not None:
+            fidelity = f"--lossy={result['lossy']}"
+        elif (self.src_fps is None and self._last_K == 1
+                and tuple(self.export) == (self.crop[2], self.crop[3])):
             fidelity = "lossless"
         else:
-            fidelity = f"--lossy={result['lossy']}"
+            fidelity = "no lossy recompression"
         msg = (f"Exported successfully.\n\n"
                f"File: {result['path']}\n"
                f"Dimensions: {result['ow']}x{result['oh']}\n"
@@ -1188,7 +1435,7 @@ class MainWindow(QMainWindow):
         self._export_finished_ui()
         self.status_label.setText("Budget unreachable - choose a reduction.")
         dlg = ImpossibleDialog(self, data["budget"], data["achievable"],
-                               data["K"], len(self.frames))
+                               data["K"], self.total_frames)
         dlg.exec()
         if dlg.chosen_K is not None:
             self._run_pipeline(K=dlg.chosen_K)
@@ -1196,14 +1443,346 @@ class MainWindow(QMainWindow):
             self.status_label.setText("Export cancelled.")
 
 
-def main():
+# --------------------------------------------------------------------------
+# Headless CLI -- for scripts and AI agents (see AGENTS.md)
+# --------------------------------------------------------------------------
+EXIT_CODE_HELP = """\
+exit codes:
+  0   success
+  1   unexpected internal error
+  2   invalid command line or option values
+  3   file problem (input missing or not a GIF/supported video, output
+      exists without --overwrite, output directory missing)
+  4   ffmpeg/gifsicle missing or failed
+  5   size budget cannot be met (see --allow-frame-drop)
+"""
+
+
+def _ensure_streams():
+    """The packaged exe is a windowed binary: launched from a console with
+    no redirection it has no stdio and stdout/stderr are None. Attach to the
+    parent console when one exists; otherwise fall back to devnull so output
+    statements never crash."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    if os.name == "nt":
+        try:
+            import ctypes
+            if ctypes.windll.kernel32.AttachConsole(0xFFFFFFFF):
+                if sys.stdout is None:
+                    sys.stdout = open("CONOUT$", "w", buffering=1)
+                if sys.stderr is None:
+                    sys.stderr = open("CONOUT$", "w", buffering=1)
+        except Exception:  # noqa: BLE001
+            pass
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w")
+
+
+def _cli_fail(code, error, message, as_json, **extra):
+    """Report a CLI failure and exit. With --json a machine-readable object
+    goes to stdout; the human-readable message always goes to stderr."""
+    if as_json:
+        obj = {"ok": False, "error": error, "message": message}
+        obj.update(extra)
+        print(json.dumps(obj, indent=2))
+    print(f"gifslice: error: {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+def _probe_or_fail(path, as_json):
+    if not os.path.isfile(path):
+        _cli_fail(EXIT_FILE, "input_not_found",
+                  f"input file not found: {path}", as_json)
+    try:
+        return probe_media(path)
+    except ToolError as e:
+        _cli_fail(EXIT_TOOL, "missing_tool",
+                  f"'{e.tool}': {e.tail}", as_json)
+    except Exception as e:  # noqa: BLE001
+        _cli_fail(EXIT_FILE, "unsupported_input",
+                  f"could not read {path}: {e}", as_json)
+
+
+def cli_probe(args):
+    info = _probe_or_fail(args.input, args.json)
+    if args.json:
+        print(json.dumps({"ok": True, **info}, indent=2))
+    else:
+        est = "~" if info["kind"] == "video" else ""
+        print(f"file:       {info['path']}")
+        print(f"kind:       {info['kind']}")
+        print(f"dimensions: {info['width']}x{info['height']} px")
+        if info["kind"] == "video":
+            print(f"fps:        {info['fps']:g}")
+        print(f"frames:     {est}{info['frames']}")
+        print(f"duration:   {info['duration_s']:.2f} s")
+        print(f"size:       {human_size(info['size_bytes'])} "
+              f"({info['size_bytes']} bytes)")
+    sys.exit(EXIT_OK)
+
+
+def cli_export(args):
+    as_json = args.json
+    info = _probe_or_fail(args.input, as_json)
+    sw, sh, n_frames = info["width"], info["height"], info["frames"]
+    is_video = info["kind"] == "video"
+    src_fps = info["fps"] if is_video else None
+
+    if args.start is not None or args.duration is not None:
+        if not is_video:
+            _cli_fail(EXIT_USAGE, "bad_arguments",
+                      "--start/--duration trim video inputs only", as_json)
+        if args.start is not None and not 0 <= args.start < info["duration_s"]:
+            _cli_fail(EXIT_USAGE, "bad_arguments",
+                      f"--start must be within the clip "
+                      f"(0..{info['duration_s']:g} s)", as_json)
+        if args.duration is not None and args.duration <= 0:
+            _cli_fail(EXIT_USAGE, "bad_arguments",
+                      "--duration must be positive", as_json)
+        eff = info["duration_s"] - (args.start or 0)
+        if args.duration is not None:
+            eff = min(eff, args.duration)
+        n_frames = max(1, round(eff * src_fps))
+
+    for path in (FFMPEG, GIFSICLE):
+        if not os.path.exists(path):
+            _cli_fail(EXIT_TOOL, "missing_tool",
+                      f"'{os.path.basename(path)}' was not found (expected "
+                      f"in {os.path.join(_app_dir(), 'bin')}; run "
+                      f"'python fetch_binaries.py' for local development)",
+                      as_json)
+
+    dest = args.output
+    if not dest.lower().endswith(".gif"):
+        _cli_fail(EXIT_USAGE, "bad_arguments",
+                  f"the output is always a GIF; -o must end in .gif: {dest}",
+                  as_json)
+    dest_dir = os.path.dirname(os.path.abspath(dest))
+    if not os.path.isdir(dest_dir):
+        _cli_fail(EXIT_FILE, "output_dir_missing",
+                  f"output directory does not exist: {dest_dir}", as_json)
+    if os.path.exists(dest) and not args.overwrite:
+        _cli_fail(EXIT_FILE, "output_exists",
+                  f"output file exists (pass --overwrite to replace): {dest}",
+                  as_json)
+
+    if args.max_mb is not None and args.max_mb <= 0:
+        _cli_fail(EXIT_USAGE, "bad_arguments",
+                  "--max-mb must be positive", as_json)
+    if args.frame_step < 1:
+        _cli_fail(EXIT_USAGE, "bad_arguments",
+                  "--frame-step must be >= 1", as_json)
+
+    if args.crop:
+        x, y, w, h = args.crop
+        if w < 1 or h < 1 or x < 0 or y < 0 or x + w > sw or y + h > sh:
+            _cli_fail(EXIT_USAGE, "bad_crop",
+                      f"--crop {x} {y} {w} {h} does not fit the "
+                      f"{sw}x{sh} source", as_json)
+        crop = [x, y, w, h]
+    else:
+        crop = [0, 0, sw, sh]
+
+    if args.discord:
+        if args.size:
+            _cli_fail(EXIT_USAGE, "bad_arguments",
+                      "--size cannot be combined with --discord-banner (the "
+                      f"export is fixed at "
+                      f"{DISCORD_EXPORT[0]}x{DISCORD_EXPORT[1]})", as_json)
+        if args.crop:
+            if abs(crop[2] / crop[3] - DISCORD_RATIO) > PRESET_TOL:
+                _cli_fail(EXIT_USAGE, "bad_crop",
+                          f"--discord-banner requires a 17:6 crop; "
+                          f"{crop[2]}x{crop[3]} is "
+                          f"{crop[2] / crop[3]:.3f}:1 "
+                          f"(want {DISCORD_RATIO:.3f}:1)", as_json)
+        else:
+            crop = reshape_to_ratio(crop, DISCORD_RATIO, sw, sh)
+        export = list(DISCORD_EXPORT)
+        budget_mb = (args.max_mb if args.max_mb is not None
+                     else DISCORD_BUDGET_MB)
+    else:
+        export = list(args.size) if args.size else [crop[2], crop[3]]
+        budget_mb = args.max_mb
+
+    limit = budget_mb is not None
+    budget_bytes = int(budget_mb * 1024 * 1024) if limit else 0
+    K = args.frame_step
+
+    def progress(msg):
+        print(msg, file=sys.stderr, flush=True)
+
+    while True:
+        try:
+            result = run_export(args.input, dest, crop, export,
+                                limit, budget_bytes, K, progress,
+                                src_fps=src_fps, start=args.start,
+                                duration=args.duration)
+            break
+        except BudgetImpossible as e:
+            if not args.allow_frame_drop:
+                _cli_fail(EXIT_BUDGET, "budget_impossible",
+                          f"the {human_size(e.budget)} budget cannot be met "
+                          f"at maximum lossy compression (smallest achievable "
+                          f"is {human_size(e.achievable)}); rerun with "
+                          f"--allow-frame-drop to reduce the frame count, or "
+                          f"loosen --max-mb / shrink --size", as_json,
+                          budget_bytes=e.budget,
+                          achievable_bytes=e.achievable, frame_step=e.K)
+            nxt = min(max(K + 1, math.ceil(e.achievable * K / budget_bytes)),
+                      n_frames)
+            if nxt <= K:
+                _cli_fail(EXIT_BUDGET, "budget_impossible",
+                          f"the {human_size(e.budget)} budget cannot be met "
+                          f"even with maximum frame reduction (smallest "
+                          f"achievable is {human_size(e.achievable)})",
+                          as_json, budget_bytes=e.budget,
+                          achievable_bytes=e.achievable, frame_step=e.K)
+            progress(f"Budget unreachable keeping 1 in {K} frames; "
+                     f"retrying keeping 1 in {nxt}...")
+            K = nxt
+        except ToolError as e:
+            tail = f": {e.tail}" if e.tail else ""
+            _cli_fail(EXIT_TOOL, "tool_failure",
+                      f"{e.tool} reported an error{tail}", as_json,
+                      tool=e.tool)
+
+    if as_json:
+        print(json.dumps({
+            "ok": True,
+            "path": os.path.abspath(result["path"]),
+            "input_kind": info["kind"],
+            "width": result["ow"], "height": result["oh"],
+            "frames": result["frames"], "size_bytes": result["size"],
+            "lossy": result["lossy"], "frame_step": K,
+            "crop": list(crop),
+        }, indent=2))
+    else:
+        if result["lossy"] is not None:
+            fidelity = f"lossy={result['lossy']}"
+        elif (not is_video and tuple(export) == (crop[2], crop[3])
+                and K == 1):
+            fidelity = "lossless (bit-identical crop)"
+        else:
+            fidelity = "re-encoded, no lossy recompression"
+        print(f"exported:   {os.path.abspath(result['path'])}")
+        print(f"dimensions: {result['ow']}x{result['oh']} px")
+        print(f"frames:     {result['frames']}")
+        print(f"size:       {human_size(result['size'])} "
+              f"({result['size']} bytes)")
+        print(f"fidelity:   {fidelity}")
+        if K > 1 and is_video:
+            print(f"frame rate:  {src_fps:g} -> {src_fps / K:.3g} fps "
+                  f"(duration preserved)")
+        elif K > 1:
+            print(f"frames kept: 1 in {K} (playback duration preserved)")
+    sys.exit(EXIT_OK)
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog=APP_NAME,
+        description="Crop, scale, and size-budget animated GIFs -- or turn "
+                    "video clips into GIFs. With no arguments, opens the "
+                    "desktop app. See AGENTS.md for the full headless "
+                    "interface.",
+        epilog=EXIT_CODE_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="command", metavar="command")
+
+    g = sub.add_parser("gui", help="launch the desktop app (the default)")
+    g.add_argument("input", nargs="?", default=None,
+                   help="GIF or video to open on launch")
+
+    pr = sub.add_parser(
+        "probe",
+        help="print an input's dimensions, frame count, duration and size")
+    pr.add_argument("input", help="path to the GIF or video to inspect")
+    pr.add_argument("--json", action="store_true",
+                    help="print a machine-readable JSON object")
+
+    ex = sub.add_parser(
+        "export", help="crop/scale/encode a GIF or video into a GIF, "
+                       "headlessly",
+        epilog=EXIT_CODE_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ex.add_argument("input", help="path to the source GIF or video")
+    ex.add_argument("-o", "--output", required=True,
+                    help="path for the exported GIF")
+    ex.add_argument("--crop", nargs=4, type=int, metavar=("X", "Y", "W", "H"),
+                    help="crop rectangle in source pixels "
+                         "(default: the full frame)")
+    ex.add_argument("--size", nargs=2, type=int, metavar=("W", "H"),
+                    help="export resolution (default: the crop size; for GIF "
+                         "input with no --max-mb that makes the crop "
+                         "lossless)")
+    ex.add_argument("--discord-banner", dest="discord", action="store_true",
+                    help="Discord banner preset: 680x240 export at 17:6 with "
+                         "a 10 MB budget; without --crop the largest "
+                         "centered 17:6 region is used")
+    ex.add_argument("--max-mb", type=float, metavar="MB",
+                    help="size budget; the highest-fidelity encode that fits "
+                         "is found automatically (default: no limit)")
+    ex.add_argument("--frame-step", type=int, default=1, metavar="N",
+                    help="keep one frame in every N; playback duration is "
+                         "preserved (default: 1, keep all)")
+    ex.add_argument("--start", type=float, metavar="SECONDS",
+                    help="video input only: start the clip here "
+                         "(default: 0)")
+    ex.add_argument("--duration", type=float, metavar="SECONDS",
+                    help="video input only: clip length to convert "
+                         "(default: to the end)")
+    ex.add_argument("--allow-frame-drop", action="store_true",
+                    help="if the budget cannot be met, drop frames "
+                         "automatically instead of failing with exit code 5")
+    ex.add_argument("--overwrite", action="store_true",
+                    help="replace the output file if it exists")
+    ex.add_argument("--json", action="store_true",
+                    help="print a machine-readable JSON result")
+    return p
+
+
+def launch_gui(initial_path=None):
     app = QApplication(sys.argv)
     icon_path = os.path.join(_app_dir(), "gifslice.ico")
     if os.path.exists(icon_path):
         app.setWindowIcon(QIcon(icon_path))
     win = MainWindow()
     win.show()
+    if initial_path:
+        QTimer.singleShot(0, lambda: win.load_media(initial_path))
     sys.exit(app.exec())
+
+
+def main(argv=None):
+    _ensure_streams()
+    argv = list(sys.argv[1:]) if argv is None else list(argv)
+    if not argv:
+        launch_gui()
+        return
+    # A single GIF/video path (e.g. a file dragged onto the exe) opens
+    # the GUI.
+    if (len(argv) == 1 and os.path.exists(argv[0])
+            and os.path.splitext(argv[0])[1].lower()
+            in VIDEO_EXTS | {".gif"}):
+        launch_gui(argv[0])
+        return
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "probe":
+            cli_probe(args)
+        elif args.command == "export":
+            cli_export(args)
+        else:
+            launch_gui(args.input)
+    except SystemExit:
+        raise
+    except Exception as e:  # noqa: BLE001
+        print(f"gifslice: internal error: {e}", file=sys.stderr)
+        sys.exit(EXIT_INTERNAL)
 
 
 if __name__ == "__main__":

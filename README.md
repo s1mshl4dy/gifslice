@@ -1,24 +1,28 @@
 # gifslice
 
-**gifslice** is a standalone Windows desktop app for cropping animated GIFs. Load
-a GIF, place and shape a crop rectangle over a looping preview, and export a
-cropped (and optionally scaled) GIF. It can target a Discord profile banner in
-one click, automatically hit a file-size budget, or perform a genuinely
-lossless crop.
+**gifslice** is a standalone Windows desktop app for cropping animated GIFs —
+and for turning video clips into GIFs. Load a GIF or a video (mp4, webm, mov,
+mkv, avi, …), place and shape a crop rectangle over a looping preview, and
+export a cropped (and optionally scaled) GIF. It can target a Discord profile
+banner in one click, automatically hit a file-size budget, or (for GIF input)
+perform a genuinely lossless crop.
 
 It is a GUI front end over a bundled `ffmpeg` + `gifsicle` pipeline.
 
 ## Zero-network guarantee
 
 **The running application makes zero network requests.** No telemetry, no
-analytics, no update checks, no crash reporting, no remote config. Every GIF is
-decoded and encoded entirely on your machine. You are invited to confirm this
+analytics, no update checks, no crash reporting, no remote config. Every GIF
+and video is decoded and encoded entirely on your machine. You are invited to confirm this
 yourself with a network monitor — gifslice opens no connections, ever. This is
 the primary safety property of the app.
 
 ## What it does
 
-- Loads an animated GIF and plays it on a continuous loop in the preview.
+- Loads an animated GIF — or a video clip — and plays it on a continuous
+  loop in the preview. Videos always export as GIF; long/large videos get a
+  downscaled, frame-capped preview, but the export always reads the
+  full-quality source.
 - Overlays a movable, resizable crop rectangle. The discarded area is shown with
   a dark mask plus a diagonal hatch.
 - **Freestyle-then-lock workflow:** shape the crop freely by eye, then lock the
@@ -29,12 +33,13 @@ the primary safety property of the app.
 - **Automatic file-size budget:** set a target size in MB and gifslice searches
   for the highest-fidelity encode that fits. If the budget genuinely cannot be
   met, it offers to drop frames (keeping playback speed unchanged).
-- **Lossless crop:** with the size limit off and the export resolution equal to
-  the crop region, the exported region is bit-identical to the source.
+- **Lossless crop:** for GIF input, with the size limit off and the export
+  resolution equal to the crop region, the exported region is bit-identical
+  to the source.
 
 ## Using the app
 
-1. Click **Open GIF…** and pick a GIF.
+1. Click **Open GIF / video…** and pick a GIF or a video clip.
 2. Drag the crop rectangle and its handles to frame the region you want.
    - With **Lock aspect ratio** off, dragging a handle reshapes the box freely.
    - Turn **Lock aspect ratio** on to freeze the current shape, then drag to
@@ -46,6 +51,23 @@ the primary safety property of the app.
 **Reset** (bottom-left) returns all controls to defaults while keeping the GIF;
 it takes two clicks to confirm. **New** drops the loaded GIF; it takes two
 clicks if you have unsaved changes, one click otherwise.
+
+## Headless CLI and agent use
+
+Everything the GUI does is also available headlessly, so scripts and AI
+agents can drive gifslice directly:
+
+```
+gifslice probe  input.gif --json
+gifslice export input.gif -o banner.gif --discord-banner --allow-frame-drop --json
+gifslice export clip.mp4  -o out.gif --start 3 --duration 5 --max-mb 8 --allow-frame-drop
+```
+
+Results go to stdout (optionally as JSON), progress to stderr, and distinct
+exit codes report what went wrong (0 success, 2 bad arguments, 3 file
+problem, 4 encoder failure, 5 size budget unreachable). **If you are an AI
+agent learning this app, read [AGENTS.md](AGENTS.md)** — it is the complete,
+authoritative reference for the headless interface.
 
 ## Fully self-contained
 
