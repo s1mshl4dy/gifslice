@@ -23,6 +23,12 @@ From the packaged Windows app:
 gifslice.exe <command> ...
 ```
 
+From the packaged macOS app:
+
+```
+/Applications/gifslice.app/Contents/MacOS/gifslice <command> ...
+```
+
 With no arguments, the GUI opens. Always pass a command for headless use.
 
 > **Packaged exe caveat:** `gifslice.exe` is a windowed binary. Its
@@ -32,9 +38,11 @@ With no arguments, the GUI opens. Always pass a command for headless use.
 > output is piped or you use `start /wait`. Capture both streams and you get
 > output and exit codes reliably.
 
-Tool binaries: on Windows, the bundled `bin\ffmpeg.exe` + `bin\gifsicle.exe`
-are always used (never the system PATH). On macOS/Linux source checkouts,
-system `ffmpeg` and `gifsicle` from the PATH are used instead.
+Tool binaries: packaged Windows and macOS apps always use the copies bundled
+inside the application. Windows source builds also use `bin\ffmpeg.exe` +
+`bin\gifsicle.exe` (never the system PATH). On macOS/Linux source checkouts,
+a local `bin/ffmpeg` + `bin/gifsicle` is preferred when present, otherwise the
+system PATH is used.
 
 ## Output contract
 

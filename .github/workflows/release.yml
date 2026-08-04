@@ -1,10 +1,10 @@
 name: release
 
-# Build and publish a standalone Windows release whenever a version tag is
-# pushed. Building the binary in public CI from public source is the core
-# integrity guarantee for this unsigned application.
+# Build and publish self-contained Windows and macOS releases whenever a
+# version tag is pushed. The macOS builds are ad-hoc signed, not notarized.
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - 'v*'
@@ -13,7 +13,7 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  build-windows:
     runs-on: windows-latest
 
     steps:
@@ -31,24 +31,21 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt pyinstaller
 
-      - name: Build with PyInstaller (--onedir)
-        run: >
-          pyinstaller --noconfirm --clean --onedir --windowed
-          --name gifslice --icon gifslice.ico gifslice.py
-
-      - name: Bundle ffmpeg and gifsicle into bin/
+      - name: Stage encoder tools
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist\gifslice\bin | Out-Null
+          New-Item -ItemType Directory -Force -Path bin | Out-Null
           $ff = Get-ChildItem C:\ProgramData\chocolatey\lib -Recurse -Filter ffmpeg.exe |
                 Select-Object -First 1
           $gs = Get-ChildItem C:\ProgramData\chocolatey\lib -Recurse -Filter gifsicle.exe |
                 Select-Object -First 1
           if (-not $ff) { throw 'ffmpeg.exe not found after install' }
           if (-not $gs) { throw 'gifsicle.exe not found after install' }
-          Copy-Item $ff.FullName dist\gifslice\bin\ffmpeg.exe
-          Copy-Item $gs.FullName dist\gifslice\bin\gifsicle.exe
-          Copy-Item gifslice.ico dist\gifslice\gifslice.ico
+          Copy-Item $ff.FullName bin\ffmpeg.exe
+          Copy-Item $gs.FullName bin\gifsicle.exe
+
+      - name: Build with PyInstaller
+        run: python build.py
 
       - name: Zip the onedir bundle
         shell: pwsh
@@ -64,9 +61,99 @@ jobs:
           "$hash  $env:ZIP" | Out-File -FilePath "$env:ZIP.sha256" -Encoding ascii
           Write-Host "SHA-256: $hash"
 
+      - name: Upload release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            ${{ env.ZIP }}
+            ${{ env.ZIP }}.sha256
+
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            architecture: apple-silicon
+          - runner: macos-15-intel
+            architecture: intel
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install encoder and bundling tools
+        run: brew install ffmpeg gifsicle dylibbundler
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt pyinstaller
+
+      - name: Build macOS app
+        env:
+          GIFSLICE_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '0.0.0' }}
+        run: python build.py
+
+      - name: Smoke test packaged CLI
+        run: |
+          app="dist/gifslice.app/Contents/MacOS/gifslice"
+          python -c 'from PIL import Image; Image.new("RGB", (32, 32), "red").save("smoke.gif")'
+          "$app" probe smoke.gif --json | grep '"ok": true'
+          "$app" export smoke.gif -o smoke-out.gif --json | grep '"ok": true'
+          test -s smoke-out.gif
+          bad_dependencies=0
+          while IFS= read -r candidate; do
+            if file "$candidate" | grep -q 'Mach-O' &&
+               otool -L "$candidate" | grep -E '/opt/homebrew/|/usr/local/'; then
+              bad_dependencies=1
+            fi
+          done < <(find dist/gifslice.app -type f)
+          test "$bad_dependencies" -eq 0
+          codesign --verify --deep --strict --verbose=2 dist/gifslice.app
+
+      - name: Create DMG
+        run: |
+          dmg="gifslice-${{ github.ref_name }}-macos-${{ matrix.architecture }}.dmg"
+          mkdir dmg-root
+          cp -R dist/gifslice.app dmg-root/
+          ln -s /Applications dmg-root/Applications
+          hdiutil create -volname gifslice -srcfolder dmg-root -ov -format UDZO "$dmg"
+          echo "DMG=$dmg" >> "$GITHUB_ENV"
+
+      - name: Compute SHA-256 checksum
+        run: shasum -a 256 "$DMG" > "$DMG.sha256"
+
+      - name: Upload release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.architecture }}
+          path: |
+            ${{ env.DMG }}
+            ${{ env.DMG }}.sha256
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs:
+      - build-windows
+      - build-macos
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download release files
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            ${{ env.ZIP }}
-            ${{ env.ZIP }}.sha256
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          files: release/*

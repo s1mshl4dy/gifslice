@@ -1,6 +1,6 @@
 # gifslice
 
-**gifslice** is a standalone Windows desktop app for cropping animated GIFs —
+**gifslice** is a standalone Windows and macOS desktop app for cropping animated GIFs —
 and for turning video clips into GIFs. Load a GIF or a video (mp4, webm, mov,
 mkv, avi, …), place and shape a crop rectangle over a looping preview, and
 export a cropped (and optionally scaled) GIF. It can target a Discord profile
@@ -73,20 +73,29 @@ authoritative reference for the headless interface.
 
 The released download is fully self-contained. There is **no install, no
 dependencies, and no setup** for the end user — `ffmpeg` and `gifsicle` are
-bundled inside the app. Download the zip, extract it, and run `gifslice.exe`.
+bundled inside the app.
 
-## Why does Windows warn about this app?
+- **Windows:** download the Windows zip, extract it, and run `gifslice.exe`.
+- **macOS:** download the DMG matching your Mac (`apple-silicon` for M-series
+  Macs or `intel` for older Macs), open it, and drag `gifslice` to Applications.
 
-gifslice is **published unsigned**. We do not own a code-signing certificate.
-Because of this:
+The macOS build is ad-hoc signed but not Apple-notarized. The first time you
+open it, macOS may require you to right-click the app, choose **Open**, and
+confirm. This exception is recorded for subsequent launches.
+
+## Why might the operating system warn about this app?
+
+gifslice does not use paid platform distribution certificates. Because of this:
 
 - **Windows SmartScreen** may show a blue "Windows protected your PC" dialog
   for the new, unsigned executable.
 - **Some antivirus engines** may flag it.
+- **macOS Gatekeeper** may block the first double-click because the app is not
+  notarized. Right-click the app and choose **Open** to approve it explicitly.
 
-This is a **false positive** caused by the packaging method (a new, unsigned
-PyInstaller executable), **not** by malicious code. New PyInstaller binaries are
-flagged by heuristic engines regardless of what they contain.
+These warnings reflect an unrecognized publisher, **not** observed malicious
+behavior. New, unsigned PyInstaller executables are also prone to antivirus
+false positives from heuristic engines.
 
 ### How to proceed
 
@@ -124,11 +133,14 @@ To produce a packaged build:
 
 ```
 pip install pyinstaller
-python build.py              # creates dist/gifslice/ (a --onedir bundle)
+python build.py
 ```
 
-The packaged folder is roughly 150–250 MB — `ffmpeg` dominates this. That size
-is expected and acceptable.
+On Windows this creates `dist/gifslice/`; on macOS it creates
+`dist/gifslice.app`. The build uses tools in `bin/` when present, otherwise
+macOS tools from `PATH`. If Homebrew tools have non-system library dependencies,
+install `dylibbundler` so they are copied into the app. Packaged downloads are
+large because `ffmpeg` dominates their size; that is expected.
 
 ## Trademark disclaimer
 

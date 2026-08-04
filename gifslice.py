@@ -1,6 +1,7 @@
 # gifslice
 #
-# A standalone Windows desktop app that loads an animated GIF or a video
+# A standalone Windows and macOS desktop app that loads an animated GIF or a
+# video
 # clip, lets you place and shape a crop rectangle over a looping preview,
 # and exports a cropped (and optionally scaled) GIF. It can target a Discord
 # profile banner in one click, hit an arbitrary file-size budget
