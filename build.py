@@ -47,16 +47,20 @@ def _tool_source(name):
     )
 
 
-def _bundle_macos_libraries(executable, frameworks_dir):
+def _bundle_macos_libraries(executables, libraries_dir):
     """Copy non-system dylibs used by a Homebrew tool into the app."""
-    output = subprocess.run(
-        ["otool", "-L", executable], capture_output=True, text=True, check=True
-    ).stdout
-    external = []
-    for line in output.splitlines()[1:]:
-        dependency = line.strip().split(" ", 1)[0]
-        if dependency.startswith(("/opt/homebrew/", "/usr/local/")):
-            external.append(dependency)
+    external = False
+    for executable in executables:
+        output = subprocess.run(
+            ["otool", "-L", executable],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        for line in output.splitlines()[1:]:
+            dependency = line.strip().split(" ", 1)[0]
+            if dependency.startswith(("/opt/homebrew/", "/usr/local/")):
+                external = True
 
     if not external:
         return
@@ -64,23 +68,25 @@ def _bundle_macos_libraries(executable, frameworks_dir):
     bundler = shutil.which("dylibbundler")
     if not bundler:
         sys.exit(
-            f"{os.path.basename(executable)} uses non-system libraries, but "
-            "dylibbundler is missing. Install it with 'brew install "
-            "dylibbundler'."
+            "An encoder uses non-system libraries, but dylibbundler is "
+            "missing. Install it with 'brew install dylibbundler'."
         )
 
-    os.makedirs(frameworks_dir, exist_ok=True)
     cmd = [
         bundler,
         "-od",
         "-b",
-        "-x",
-        executable,
-        "-d",
-        frameworks_dir,
-        "-p",
-        "@executable_path/../../Frameworks/",
     ]
+    for executable in executables:
+        cmd.extend(("-x", executable))
+    cmd.extend(
+        (
+            "-d",
+            libraries_dir,
+            "-p",
+            "@executable_path/../../Frameworks/gifslice-tools/",
+        )
+    )
     print("Running:", " ".join(cmd))
     subprocess.run(cmd, check=True)
 
@@ -138,14 +144,17 @@ def _build_macos(tool_sources):
     contents_dir = os.path.join(app_dir, "Contents")
     bin_dst = os.path.join(contents_dir, "MacOS", "bin")
     frameworks_dir = os.path.join(contents_dir, "Frameworks")
+    tool_libraries_dir = os.path.join(frameworks_dir, "gifslice-tools")
     os.makedirs(bin_dst, exist_ok=True)
 
+    executables = []
     for name, source in tool_sources.items():
         destination = os.path.join(bin_dst, name)
         shutil.copy2(source, destination)
         os.chmod(destination, 0o755)
         print(f"Copied {source} -> {destination}")
-        _bundle_macos_libraries(destination, frameworks_dir)
+        executables.append(destination)
+    _bundle_macos_libraries(executables, tool_libraries_dir)
 
     version = os.environ.get("GIFSLICE_VERSION", "").removeprefix("v")
     if version:
